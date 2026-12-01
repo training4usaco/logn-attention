@@ -1,0 +1,5 @@
+layers infiloop infiloop_minus infiloop_plus ours ours_minus ours_plus control control_minus control_plus bothlogn bothlogn_minus bothlogn_plus
+448 82.06 1.21 1.14 75.07 1.35 1.30 66.11 1.46 1.43 44.17 1.51 1.53
+2688 86.08 1.09 1.03 86.40 1.08 1.02 69.51 1.43 1.39 45.31 1.52 1.53
+10752 85.99 1.10 1.03 88.31 1.02 0.95 70.31 1.42 1.38 nan nan nan
+21504 86.04 1.10 1.03 88.92 1.00 0.93 70.48 1.42 1.38 nan nan nan

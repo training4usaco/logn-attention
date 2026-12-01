@@ -1,0 +1,319 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+\usetikzlibrary{positioning,fit,arrows.meta,calc,backgrounds}
+\usepackage{placeins}
+
+\newcommand{\res}[2]{\ifcsname res@#1@#2\endcsname\csname res@#1@#2\endcsname\else\textbf{TBD}\fi}
+\newcommand{\ci}[2]{\ifcsname ci@#1@#2\endcsname\csname ci@#1@#2\endcsname\else\textbf{TBD}\fi}
+\newcommand{\resci}[2]{\ifcsname res@#1@#2\endcsname\ifcsname best@#1@#2\endcsname\textbf{\csname res@#1@#2\endcsname}\else\csname res@#1@#2\endcsname\fi\,{\scriptsize\csname ci@#1@#2\endcsname}\else\textbf{TBD}\fi}
+\newcommand{\resb}[2]{\ifcsname res@#1@#2\endcsname\ifcsname best@#1@#2\endcsname\textbf{\csname res@#1@#2\endcsname}\else\csname res@#1@#2\endcsname\fi\else\textbf{TBD}\fi}
+\newcommand{\pv}[3]{\ifcsname p@#1@#2@#3\endcsname\csname p@#1@#2@#3\endcsname\else\textbf{TBD}\fi}
+\newcommand{\gap}[1]{\ifcsname gap@#1\endcsname\csname gap@#1\endcsname\else\textbf{TBD}\fi}
+\newcommand{\gapci}[1]{\ifcsname gapci@#1\endcsname\csname gapci@#1\endcsname\else\textbf{TBD}\fi}
+\newcommand{\flips}[3]{\ifcsname flips@#1@#2@#3\endcsname\csname flips@#1@#2@#3\endcsname\else\textbf{TBD}\fi}
+\newcommand{\dgain}[3]{\ifcsname dgain@#1@#2@#3\endcsname\csname dgain@#1@#2@#3\endcsname\else\textbf{TBD}\fi}
+\newcommand{\dloss}[3]{\ifcsname dloss@#1@#2@#3\endcsname\csname dloss@#1@#2@#3\endcsname\else\textbf{TBD}\fi}
+\newcommand{\dpv}[3]{\ifcsname dp@#1@#2@#3\endcsname\csname dp@#1@#2@#3\endcsname\else\textbf{TBD}\fi}
+\InputIfFileExists{generated/results.tex}{}{}
+\newcommand{\lia}{log-$n$ attention}
+\newcommand{\Lia}{Log-$n$ attention}
+\newcommand{\lian}{log-$n$}
+
+\title{Log-$n$ Scaled Attention for\\Long-Running Looped Transformers}
+\author{Alex Liu}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Looped Transformers can spend more test-time compute by running more iterations, but passing only the latest state forward lets later iterations overwrite earlier progress. Attending over all previous iterates avoids this, yet softmax attention dilutes as the number of iterates $n$ grows. We propose \emph{\lia}, which keeps the full history and multiplies the iterate scores by $\log n$, so that a clearly better iterate keeps its weight as the history grows. In a 7M-parameter recursive reasoner on Sudoku-Extreme, we apply it to the outer loop and add outer iterations at test time, keeping the inner loop at its trained length. The same weights keep improving as the loop runs longer: from 2{,}688 to 21{,}504 executed layers they solve \dgain{ours}{H32L6_S6}{H32L6_S48} further puzzles and lose \dloss{ours}{H32L6_S6}{H32L6_S48}. Decay-based iterate attention (InfiLoop) is ahead near the training depth (\res{infiloop}{H3L6_S12}\% against \res{ours}{H3L6_S12}\%) but plateaus in our reproduction, and at 21{,}504 layers \lia{} reaches \res{ours}{H32L6_S48}\% against \res{infiloop}{H32L6_S48}\% (paired McNemar test, \pv{ours}{infiloop}{H32L6_S48}). A control without the $\log n$ scale is 9 to 18 points weaker at every depth evaluated. All results use one training seed per configuration.
+\end{abstract}
+
+\section{Introduction}
+Looped Transformers reuse one block many times, so test-time compute can be increased simply by running more iterations \cite{dehghani2019universal,geiping2025recurrent}. Recursive reasoners such as HRM and TRM \cite{wang2025hrm,jolicoeur2025trm} nest two such loops and reach strong results on puzzle benchmarks with a few million parameters. Under the usual \emph{carry-last} rule, each iteration's output replaces the recurrent state, and accuracy can fall as iterations are added because later updates overwrite states that were already correct \cite{bansal2022overthinking,li2026infiloop}.
+
+Attention Residuals \cite{kimi2026attnres} replace fixed residual connections with softmax attention over the outputs of earlier layers. Applied to the loop axis, the same idea lets each iteration's input be an attention-weighted mixture of all previous iterates, so a good intermediate state is never simply overwritten. Unlike a stack of layers, however, a loop has no fixed length: the number of iterates $n$ grows with test-time depth. With a fixed logit gap $\Delta$ between the best iterate and the rest, softmax gives the best iterate weight $e^\Delta/(e^\Delta+n-1)$, which vanishes as $n$ grows. Running the loop longer can therefore crowd out exactly the states the mechanism was meant to preserve.
+
+There are two ways to counter this crowding. One is to discount old iterates by their age, as in InfiLoop \cite{li2026infiloop}, which combines content scores with a learned exponential decay and obtains a constant-memory recurrence.\footnote{The idea of $\log n$-scaled attention over loop iterates was developed independently of InfiLoop, in preliminary experiments on a looped language model that predate its release. All experiments reported here were run afterwards, on InfiLoop's public implementation.} The other, which we propose, is to keep every iterate and instead sharpen the attention as the history grows, that is, concentrate its weight on fewer iterates. Scaling attention logits by $\log n$ is known to counter dilution in sequence attention \cite{chiang2022overcoming,nakanishi2025ssmax}: with logits scaled by $\kappa\log n$ for a factor $\kappa$, the best iterate's weight becomes $n^{\kappa\Delta}/(n^{\kappa\Delta}+n-1)$, which no longer vanishes as $n$ grows once $\kappa\Delta\ge1$. Under this rule an old state loses weight only to higher-scoring ones, never just because it is old.
+
+We make the following contributions:
+\begin{itemize}
+\item \textbf{\Lia}, a decay-free iterate attention whose sharpness grows with the length of the history (Section~\ref{sec:method}).
+\item \textbf{Depth scaling where it is designed to help.} With the inner loop kept at its trained length, unclipped \lia{} on the outer axis trails near the training depth but keeps gaining as outer iterations are added at test time, through more outer cycles and more segments, overtaking decay-based attention, which plateaus in our reproduction. The gain shows within a single checkpoint: run from 2{,}688 to 21{,}504 layers, the same weights solve \dgain{ours}{H32L6_S6}{H32L6_S48} further puzzles and lose \dloss{ours}{H32L6_S6}{H32L6_S48} (Section~\ref{sec:main}).
+\item \textbf{Evidence that points to the $\log n$ scale.} Without it, the same model is 9 to 18 points weaker at every evaluated depth, so dropping decay and the score clip does not explain the gain. A softmax that is simply more concentrated is an unlikely explanation as well: the learned scale is below one throughout training, and the two models put the same weight on their top iterate at the end of the training history. As the history grows beyond it, the control's largest mixing weight falls by more than half, while that of \lia{} holds steady. We report these as observed trends, not as a causal test (Sections~\ref{sec:abl} and~\ref{sec:why}).
+\item \textbf{Why outer only and unclipped.} Applied to both recurrence axes with InfiLoop's score clip, \lia{} collapses: 96\% of outer scores sit at the clip, so outer mixing stays nearly uniform over the whole history despite the $\log n$ scale, and the inner connection reduces to a running mean of the inner iterates (Section~\ref{sec:abl}).
+\end{itemize}
+
+Code, evaluation outputs, and the sources of this paper are available at \url{https://github.com/training4usaco/logn-attention}.
+
+\section{Background}\label{sec:background}
+\paragraph{Recursive reasoner.} We use the 7M-parameter nested recursive reasoner released with InfiLoop \cite{li2026infiloop}, which builds on TRM \cite{jolicoeur2025trm}. A shared block $f_\theta$ (two Transformer layers with a depthwise convolution) updates an answer state $z_H$ and a scratchpad state $z_L$. One outer cycle runs $L$ inner updates $z_L \leftarrow f_\theta(z_L, z_H + x)$ followed by one outer update $z_H \leftarrow f_\theta(z_H, z_L)$, where $x$ embeds the puzzle. A segment runs $H$ outer cycles. We name a setting by these two counts: H3L6 means $H=3$ outer cycles per segment and $L=6$ inner updates per cycle, and H32L6 raises $H$ to 32. Training uses H3L6 and deep supervision over $S=12$ segments, with the recurrent state carried between them. A setting with $S$ segments executes $2SH(L+1)$ Transformer layers. Figure~\ref{fig:arch} shows the three nested loops.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2mm, width=1.7mm]},
+  blk/.style={draw, line width=0.8pt, rounded corners=3pt, minimum width=29mm, minimum height=6.5mm, inner sep=2pt},
+  arr/.style={->, line width=0.8pt},
+  app/.style={->, line width=0.6pt, densely dashed},
+  cell/.style={draw, fill=white, line width=0.6pt, minimum width=6mm, minimum height=5mm, inner sep=0pt, font=\scriptsize},
+  rep/.style={font=\small},
+  lab/.style={font=\sffamily\scriptsize, inner sep=1.5pt},
+  note/.style={font=\sffamily\scriptsize, inner sep=1pt, align=center, text=black!65},
+]
+\definecolor{embpink}{RGB}{252,224,225}
+\definecolor{attnorange}{RGB}{252,226,196}
+\definecolor{blockblue}{RGB}{194,232,247}
+\definecolor{outgreen}{RGB}{205,233,213}
+
+\node (in) at (0,0) {Puzzle};
+\node[blk, fill=embpink] (emb) at (0,0.9) {Puzzle Embedding};
+\node[circle, draw, line width=0.8pt, inner sep=0pt, minimum size=4.2mm, fill=white] (plus) at (0,2.05) {};
+\draw[line width=0.8pt] (plus.north) -- (plus.south) (plus.west) -- (plus.east);
+\node[blk, fill=blockblue] (fL) at (0,3.0) {$f_\theta(z_L,\, z_H{+}x)$};
+\node[blk, fill=attnorange] (aL) at (0,4.0) {Decay Attention};
+\coordinate (jL) at (0,4.75);
+\node[blk, fill=blockblue] (fH) at (0,5.85) {$f_\theta(z_H,\, z_L)$};
+\node[blk, fill=attnorange] (aH) at (0,6.85) {Log-$n$ Attention};
+\coordinate (jH) at (0,7.6);
+\node[blk, fill=outgreen] (dec) at (0,8.65) {Decode};
+\node (out) at (0,9.65) {Answer};
+
+\draw[arr] (in) -- (emb);
+\draw[arr] (emb) -- (plus);
+\draw[arr] (plus) -- (fL);
+\draw[arr] (fL) -- (aL);
+\draw[arr] (aL) -- (fH);
+\draw[arr] (fH) -- (aH);
+\draw[arr] (aH) -- (dec);
+\draw[arr] (dec) -- (out);
+
+\draw[arr] (jL) -| (-1.95,3.0) -- (fL.west);
+\node[lab, anchor=south west] at (-1.92,4.75) {$z_L$, next step};
+\draw[arr] (jH) -| (-3.25,2.05) -- (plus.west);
+\draw[arr] (-3.25,5.85) -- (fH.west);
+\node[lab, anchor=south west] at (-3.22,7.6) {$z_H$, next cycle};
+
+\foreach \i/\t in {0/$z_0$,1/$\cdots$,2/$z_t$} {
+  \node[cell] (iL\i) at ($(3.15,4.0)+(-0.6+0.6*\i,0)$) {\t};
+  \node[cell] (iH\i) at ($(6.1,6.85)+(-0.6+0.6*\i,0)$) {\t};
+}
+\draw[arr] (iL0.west) -- (aL.east);
+\draw[arr] (iH0.west) -- (aH.east);
+\draw[app] (0,3.5) -| (iL2.south);
+\draw[app] (0,6.35) -| (iH2.south);
+\node[note, anchor=south] at ($(iL1.north)+(0,0.08)$) {inner history:\\$\le L{+}1$ iterates,\\reset every cycle};
+\node[note, anchor=south] at ($(iH1.north)+(0,0.08)$) {outer history:\\$1{+}SH$ iterates,\\kept across segments};
+
+\begin{scope}[on background layer]
+  \draw[line width=0.8pt, rounded corners=8pt, fill=black!4] (-4.35,1.4) rectangle (4.7,9.15);
+  \draw[line width=0.8pt, rounded corners=8pt, fill=black!8] (-3.55,1.6) rectangle (4.4,8.05);
+  \draw[line width=0.8pt, rounded corners=8pt, fill=black!13] (-2.25,2.45) rectangle (1.75,5.2);
+\end{scope}
+\node[rep] at (-2.62,3.7) {$L\times$};
+\node[rep] at (-3.95,4.8) {$H\times$};
+\node[rep] at (-4.75,5.3) {$S\times$};
+\end{tikzpicture}
+\caption{The recursive reasoner in our configuration. The shared block $f_\theta$ runs $L$ times in the inner loop and once in the outer update; $\oplus$ adds $z_H$ to the puzzle embedding $x$. Each output is appended to its history (dashed arrows) and mixed with it by attention (solid arrows). The inner history resets every outer cycle; the outer history persists across segments. The decay baseline uses decay attention for both mixes.}
+\label{fig:arch}
+\end{figure}
+
+\paragraph{Iterate attention.} Iterate attention replaces each assignment above with a mixture over the iterates $z_0,\dots,z_t$ produced so far on that axis:
+\begin{equation}
+h_t=\sum_{i=0}^{t}\alpha_{t,i} z_i,\qquad s_i=q^\top\mathrm{RMSNorm}(z_i),
+\end{equation}
+with a learned pseudo-query $q$ per axis. The rules differ in how they keep the weights $\alpha_{t,i}$ informative as $t$ grows:
+\begin{align}
+\text{plain:}\quad &\alpha_{t,i}\propto \exp(s_i),\\
+\text{decay (InfiLoop):}\quad &\alpha_{t,i}\propto \exp\big(s_i-\lambda(t-i)\big),\\
+\text{\lian{} (ours):}\quad &\alpha_{t,i}\propto \exp\big(\kappa\log(t+1)\,s_i\big).
+\end{align}
+Scores are computed separately at every token position, so each position mixes its own history. InfiLoop parameterises its decay as $\beta=e^{-\lambda}\in(0,1)$; when scores are tied, the newest iterate's weight settles at $1-\beta$. The inner history resets every outer cycle, so it holds at most $L+1$ iterates. The outer history persists for the whole puzzle and holds $1+SH$ iterates, which reaches the hundreds or thousands at large test-time depth. InfiLoop clips scores to $\pm8$; its decay rule accumulates $\exp(s_i)$ in running sums.
+
+\section{Method}\label{sec:method}
+\paragraph{\Lia.} \Lia{} computes
+\begin{equation}
+\alpha_{t,i}=\mathrm{softmax}_i\big(\kappa\,\log(n)\, s_i\big),\qquad n=t+1,\qquad \kappa=1+\delta,
+\end{equation}
+with a learned scalar $\delta$ initialised at zero. Because the scale changes with $n$ and acts differently on each iterate, \lia{} does not admit a constant-memory recurrence: it stores the history and recomputes the softmax each step. The softmax subtracts its maximum, so \lia{} needs no score clipping, and leaving scores unclipped keeps any gaps between them intact.
+
+\paragraph{Configurations.} All configurations share the model and training recipe and differ only in the connection. The main comparison is between:
+\begin{itemize}
+\item \textbf{Decay (InfiLoop)}: decay on both axes, scores clipped to $\pm8$.
+\item \textbf{\lian{} (ours)}: \lia{} with unclipped scores on the outer axis and decay on the inner axis.
+\end{itemize}
+Two further configurations isolate the choices in ours:
+\begin{itemize}
+\item \textbf{No-log control}: as ours, but with plain softmax on the outer axis, that is, InfiLoop's outer attention without decay. This differs from \lia{} only in omitting the learned scale $\kappa\log n$ (and with it the single scalar $\delta$).
+\item \textbf{\lian, both axes}: \lia{} on both axes, scores clipped to $\pm8$ as in InfiLoop.
+\end{itemize}
+
+\section{Experimental setup}
+\paragraph{Data and training.} Sudoku-Extreme \cite{wang2025hrm}: 1{,}000 training puzzles with 1{,}000 augmentations each, and 422{,}786 test puzzles. We use the training recipe released with InfiLoop: AdamW with learning rate $10^{-4}$, weight decay $1.0$, batch 768, $H=3$, $L=6$, 12 supervision segments, 78{,}125 optimizer steps, and EMA $0.999$. We use bf16 and evaluate the final EMA checkpoint. Each configuration in this version is trained with a \textbf{single seed} (seed 0).
+
+\paragraph{Evaluation.} Every checkpoint is evaluated on the same fixed random sample of 4{,}096 test puzzles (sampling seed 0). We report exact-board accuracy at the training depth (H3L6, $S=12$) and on a depth sweep that extrapolates beyond training: H32L6, which keeps the inner loop at its trained length and grows the outer history to $1+32S$ iterates, evaluated at $S\in\{1,6,24,48\}$. We also evaluate one intermediate point with the same inner loop, H12L6 with $S=6$ (73 iterates). For comparison with InfiLoop's reported numbers we also evaluate H6L12 with $S=12$, the setting of their depth study. Since all configurations see identical puzzles, we compare them with exact paired McNemar tests \cite{mcnemar1947}, without correction for multiple comparisons, and report a 95\% Wilson interval for each accuracy. These intervals reflect only the sampling of test puzzles, not training-seed variance.
+
+\section{Results}
+We first show that \lia{} keeps improving as outer iterations are added at test time (Section~\ref{sec:main}), then ablate the design choices behind it (Section~\ref{sec:abl}). Section~\ref{sec:why} looks at what might explain the gain.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{lrccc}
+\toprule
+setting & layers & decay (InfiLoop) & \lian{} (ours) & no-log control \\
+\midrule
+H3L6, $S=12$ (train) & 504 & \resci{infiloop}{H3L6_S12} & \resci{ours}{H3L6_S12} & \resci{control}{H3L6_S12} \\
+H32L6, $S=1$ & 448 & \resci{infiloop}{H32L6_S1} & \resci{ours}{H32L6_S1} & \resci{control}{H32L6_S1} \\
+H32L6, $S=6$ & 2{,}688 & \resci{infiloop}{H32L6_S6} & \resci{ours}{H32L6_S6} & \resci{control}{H32L6_S6} \\
+H32L6, $S=24$ & 10{,}752 & \resci{infiloop}{H32L6_S24} & \resci{ours}{H32L6_S24} & \resci{control}{H32L6_S24} \\
+H32L6, $S=48$ & 21{,}504 & \resci{infiloop}{H32L6_S48} & \resci{ours}{H32L6_S48} & \resci{control}{H32L6_S48} \\
+\bottomrule
+\end{tabular}
+\caption{Exact accuracy (\%) on a fixed sample of 4{,}096 Sudoku-Extreme test puzzles (one training seed), with 95\% Wilson intervals in brackets. All models were trained at H3L6 with $S=12$. Bold marks the best result in each row and any result not significantly different from it (paired McNemar test, $p\ge0.05$).}
+\label{tab:main}
+\end{table}
+\begin{figure}[t]
+\centering
+\IfFileExists{generated/depth_H32L6.dat}{%
+\begin{tikzpicture}
+\begin{axis}[width=0.78\linewidth, height=5.6cm, xmode=log, xmin=300, xmax=30000, ymin=60, ymax=94, clip=false,
+  xlabel={executed layers (log scale)}, ylabel={exact accuracy (\%)}, grid=major, grid style={gray!20},
+  legend style={font=\scriptsize, at={(0.5,-0.28)}, anchor=north, legend columns=3, draw=none, /tikz/every even column/.append style={column sep=8pt}},
+  unbounded coords=jump, error bars/y dir=both, error bars/y explicit, error bars/error bar style={line width=0.6pt}]
+\draw[dashed, gray!70] (axis cs:504,60) -- (axis cs:504,94);
+\node[font=\scriptsize, gray, anchor=west] at (axis cs:520,61.8) {training depth};
+\addplot[red!80!black, line width=1.6pt, mark=square*, mark size=2.2pt]
+  table[x=layers, y=ours, y error plus=ours_plus, y error minus=ours_minus] {generated/depth_H32L6.dat};
+\addlegendentry{\lian{} (ours)}
+\addplot[blue!70!black, line width=0.9pt, mark=*, mark size=1.8pt]
+  table[x=layers, y=infiloop, y error plus=infiloop_plus, y error minus=infiloop_minus] {generated/depth_H32L6.dat};
+\addlegendentry{decay (InfiLoop)}
+\addplot[gray, line width=0.9pt, dashed, mark=triangle*, mark size=2pt, mark options={solid}]
+  table[x=layers, y=control, y error plus=control_plus, y error minus=control_minus] {generated/depth_H32L6.dat};
+\addlegendentry{no-log control}
+\end{axis}
+\end{tikzpicture}}{\fbox{\parbox{0.9\linewidth}{\centering Depth-scaling figure: generated once evaluation results are available.}}}
+\caption{Exact accuracy against executed layers on the H32L6 sweep, with 95\% Wilson intervals. The dashed line marks the training depth (504 layers).}
+\label{fig:depth}
+\end{figure}
+\subsection{\Lia{} keeps improving as outer iterations are added}\label{sec:main}
+Table~\ref{tab:main} and Figure~\ref{fig:depth} compare \lia{} with InfiLoop's decay-based attention at the training depth and along the H32L6 sweep. The sweep keeps the inner loop at its trained length ($L=6$) and adds outer iterations at test time, through more outer cycles per segment ($H=32$, against 3 in training) and more segments $S$. This is the regime \lia{} is designed for, and our claims are confined to it: \lia{} keeps improving as outer iterations accumulate, and it starts behind decay and overtakes it.
+
+\paragraph{Scaling with depth.} \Lia{} improves at every step of the sweep, with diminishing returns: \res{ours}{H32L6_S1}\% at $S=1$, \res{ours}{H32L6_S6}\% at $S=6$, \res{ours}{H32L6_S24}\% at $S=24$ (10{,}752 layers, an outer history of 769 iterates), and \res{ours}{H32L6_S48}\% at $S=48$ (21{,}504 layers, 1{,}537 iterates, about 40 times the longest history seen in training). This can be read off a single checkpoint, without comparing training runs. Between $S=6$ and $S=48$ the same weights solve \dgain{ours}{H32L6_S6}{H32L6_S48} further puzzles of the 4{,}096 and lose \dloss{ours}{H32L6_S6}{H32L6_S48} (\dpv{ours}{H32L6_S6}{H32L6_S48}), and between $S=24$ and $S=48$ they still gain \dgain{ours}{H32L6_S24}{H32L6_S48} and lose \dloss{ours}{H32L6_S24}{H32L6_S48} (\dpv{ours}{H32L6_S24}{H32L6_S48}). Added outer iterations are still being turned into solved puzzles at 21{,}504 layers, and they almost never undo a solution, although the factor $\log n$ roughly doubles between the training history and $S=48$, beyond anything seen in training.
+
+\paragraph{Comparison with decay.} Our decay reproduction stops improving after about 2{,}700 layers: it reaches \res{infiloop}{H32L6_S6}\%, \res{infiloop}{H32L6_S24}\%, and \res{infiloop}{H32L6_S48}\% at $S=6$, $24$, and $48$, and between $S=6$ and $S=48$ the same decay weights gain \dgain{infiloop}{H32L6_S6}{H32L6_S48} puzzles and lose \dloss{infiloop}{H32L6_S6}{H32L6_S48} (\dpv{infiloop}{H32L6_S6}{H32L6_S48}). The two methods are statistically indistinguishable at $S=6$ (\pv{ours}{infiloop}{H32L6_S6}). At the two largest depths \lia{} is significantly ahead: \flips{ours}{infiloop}{H32L6_S24} puzzles solved only by \lia{} versus only by decay at $S=24$ (\pv{ours}{infiloop}{H32L6_S24}), and \flips{ours}{infiloop}{H32L6_S48} at $S=48$ (\pv{ours}{infiloop}{H32L6_S48}).
+
+\paragraph{Near the training depth.} \Lia{} trails decay at the training depth (\res{ours}{H3L6_S12}\% against \res{infiloop}{H3L6_S12}\%, outer history of 37 iterates) and at H32L6 with $S=1$ (\res{ours}{H32L6_S1}\% against \res{infiloop}{H32L6_S1}\%, 33 iterates; \pv{ours}{infiloop}{H32L6_S1}). It also trails at H12L6 with $S=6$ (\res{ours}{H12L6_S6}\% against \res{infiloop}{H12L6_S6}\%, 73 iterates; \pv{ours}{infiloop}{H12L6_S6}), a history still short of the point where the two methods meet. We do not isolate the cause. Two candidates are that the learned scale is small ($\kappa=0.255$), so the short histories of the early segments are mixed with far less concentrated weights than later ones ($\kappa\log n=0.35$ at $n=4$, against $0.92$ at $n=37$), and that early iterates, including the initial state, remain in the pool, whereas decay discards them.
+
+\paragraph{Baseline reproduction.} At the training depth our decay checkpoint is close to InfiLoop's report (\res{infiloop}{H3L6_S12}\% here against 82.1\% in their Table~2, on different puzzle samples). At the deeper H6L12 setting with $S=12$ (1{,}872 layers), however, we obtain \res{infiloop}{H6L12_S12}\% against the reported 90.9\%. InfiLoop also reports continued improvement beyond 20{,}000 steps, whereas our reproduction plateaus from about 2{,}700 layers. The plateau of decay in our comparisons may therefore be a property of this reproduction rather than of decay-based attention. The authors' standalone release notes that it has not been retrained to the reported accuracy, and all comparisons here are against that released implementation as we trained it.
+
+\FloatBarrier
+\subsection{Ablations}\label{sec:abl}
+Our configuration differs from InfiLoop's in three choices: it scales the outer scores by $\kappa\log n$ instead of decaying them, it leaves them unclipped, and it keeps decay on the inner axis. Table~\ref{tab:ablation} shows the accuracy when each choice is undone.
+
+\begin{table}[!htb]
+\centering
+\small
+\begin{tabular}{lllccc}
+\toprule
+configuration & inner axis & outer axis & train & H32L6, $S=6$ & H32L6, $S=48$ \\
+\midrule
+\lian{} (ours) & decay & \lian, unclipped & \resb{ours}{H3L6_S12} & \resb{ours}{H32L6_S6} & \resb{ours}{H32L6_S48} \\
+without $\log n$ & decay & softmax, unclipped & \resb{control}{H3L6_S12} & \resb{control}{H32L6_S6} & \resb{control}{H32L6_S48} \\
+\lian{} on both axes & \lian & \lian, clipped & \resb{bothlogn}{H3L6_S12} & \resb{bothlogn}{H32L6_S6} & -- \\
+Decay (InfiLoop) & decay & decay, clipped & \resb{infiloop}{H3L6_S12} & \resb{infiloop}{H32L6_S6} & \resb{infiloop}{H32L6_S48} \\
+\bottomrule
+\end{tabular}
+\caption{Exact accuracy (\%) when each choice in our configuration is undone. ``Clipped'' means scores are limited to $[-8,8]$, as in InfiLoop. Bold marks the best result in each column and any result not significantly different from it (paired McNemar test, $p\ge0.05$). A dash marks a setting not evaluated.}
+\label{tab:ablation}
+\end{table}
+
+\paragraph{The $\log n$ scale.} The no-log control is our configuration with the scale removed: a plain softmax over the same full, unclipped outer history. It is the weakest of the three at every depth. At the training depth it reaches \res{control}{H3L6_S12}\% against \res{ours}{H3L6_S12}\% for \lia{} (\pv{ours}{control}{H3L6_S12}), it stays about 16 points below decay along the whole sweep, and at $S=48$ it is about 18 points below \lia{} (\pv{ours}{control}{H32L6_S48}). Keeping the whole history and dropping the clip therefore do not explain the gain by themselves. Nor is the scale simply a larger temperature: both models learn outer queries of the same size ($\|q\|=10.0$ and $10.3$), and with the learned $\kappa=0.255$ the scale $\kappa\log n$ stays below one for every history seen in training.
+
+\paragraph{Outer axis only, unclipped.} Applied to both axes under InfiLoop's score clip, \lia{} collapses to \res{bothlogn}{H3L6_S12}\% at the training depth and gains almost nothing from more depth (Table~\ref{tab:ablation}). InfiLoop limits every score to $[-8,8]$, so a score beyond the limit becomes exactly $\pm8$ and such scores are tied. In this model 96\% of outer scores sit at the clip at the training depth and outer mixing is nearly uniform, with an effective 35.6 of 37 iterates mixed, which leaves the scale nothing to amplify. Its inner mixing is a nearly uniform running mean as well, although none of its inner scores reach the clip. We therefore apply \lia{} to the outer axis only, where the history grows with test-time depth, and leave its scores unclipped, which the softmax permits because it subtracts its maximum. This model changes the inner rule and the clipping together, so we cannot say how much each contributes to the collapse.
+
+\section{Analysis}\label{sec:why}
+The ablations show that the $\log n$ scale matters, but not how it helps. This section looks at how the trained models mix their outer history along one long trajectory. The measurements are trends in the trained models, and the explanations we offer for them are untested.
+
+\begin{figure}[!htb]
+\centering
+\IfFileExists{generated/routing_depth.dat}{%
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=1.7cm}, width=0.47\linewidth, height=5cm,
+  xmode=log, xmin=8, xmax=2000, xlabel={outer history $n$ (log scale)}, grid=major, grid style={gray!20},
+  legend style={font=\scriptsize, draw=none, legend columns=3, /tikz/every even column/.append style={column sep=8pt}}]
+\nextgroupplot[ymin=0, ymax=0.9, ylabel={largest mixing weight}, legend to name=mechlegend]
+\draw[dashed, gray!70] (axis cs:37,0) -- (axis cs:37,0.9);
+\node[font=\scriptsize, gray, anchor=west] at (axis cs:39,0.82) {longest training history};
+\addplot[red!80!black, line width=1.6pt] table[x=n, y=ours_top] {generated/routing_depth.dat};
+\addlegendentry{\lian{} (ours)}
+\addplot[gray, line width=0.9pt, dashed] table[x=n, y=control_top] {generated/routing_depth.dat};
+\addlegendentry{no-log control}
+\addplot[blue!70!black, line width=0.9pt] table[x=n, y=infiloop_top] {generated/routing_depth.dat};
+\addlegendentry{decay (InfiLoop)}
+\nextgroupplot[ymin=20, ymax=90, ylabel={exact accuracy (\%)}]
+\draw[dashed, gray!70] (axis cs:37,20) -- (axis cs:37,90);
+\addplot[red!80!black, line width=1.6pt] table[x=n, y=ours_acc] {generated/routing_depth.dat};
+\addplot[gray, line width=0.9pt, dashed] table[x=n, y=control_acc] {generated/routing_depth.dat};
+\addplot[blue!70!black, line width=0.9pt] table[x=n, y=infiloop_acc] {generated/routing_depth.dat};
+\end{groupplot}
+\end{tikzpicture}
+
+\ref{mechlegend}}{\fbox{\parbox{0.9\linewidth}{\centering Routing figure: generated once evaluation results are available.}}}
+\caption{Routing and accuracy along one H32L6, $S=48$ trajectory (the first 512 test puzzles). Left: the largest mixing weight, the mean of $\max_i\alpha_i$. Right: exact accuracy on the same puzzles. The dashed line marks the longest history seen in training (37 iterates).}
+\label{fig:mech}
+\end{figure}
+
+\paragraph{Routing as the history grows.} To see how \lia{} and the no-log control route, we reconstruct their exact mixing weights from the stored iterate scores, on the first 512 test puzzles with the final checkpoints (Figure~\ref{fig:mech}). Every routing statistic is a mean over puzzles and board positions. These puzzles are harder than the main sample (at $S=48$ \lia{} solves 84.8\% of them, against \res{ours}{H32L6_S48}\% in Table~\ref{tab:main}), so the accuracies in this section are not comparable with Table~\ref{tab:main}. At the end of the training range the two concentrate their attention equally, with a largest weight of $0.35$ in both at 33 iterates, so the control's deficit there is not explained by how concentrated its attention is. Beyond the training range they separate: the control's largest weight falls to $0.16$ at 1{,}537 iterates, while that of \lia{} settles near $0.30$ (left panel). The control also settles early. At the end of the training history it gives the newest iterate less weight than \lia{} does ($0.03$ against $0.05$ at 37 iterates), and its state moves about half as much per outer update (a relative change of $0.003$ against $0.006$). The puzzles it solves are first solved at outer update 18 on average, against 38 for \lia{}, and its accuracy is nearly flat after about 100 iterates, rising from 58.6\% to 62.5\% where \lia{} rises from 69.3\% to 84.8\% (right panel). These are trends along one trajectory, not a causal test. A plausible reading is that the growing scale offsets the dilution described in the introduction, so that the iterates the model has selected keep their weight while later iterations go on refining the state, whereas the control stops moving before it has solved the harder puzzles.
+
+\paragraph{Decay's fixed window.} The same measurements, taken for decay along the same trajectory, suggest why it stops improving where \lia{} does not. In our reproduction, decay mixes over a short window that does not grow. Its effective number of mixed iterates, $1/\sum_i\alpha_i^2$, is 2.7 at 37 iterates and 2.5 at 1{,}537, which is what geometric decay with the learned $\beta=0.425$ gives when the content scores play little part. The score clip is not the reason: 13\% of decay's outer scores sit at the clip at 37 iterates and 4\% at 1{,}537. Each decay update is therefore close to a fixed damped step from the previous state, with more than half of the weight on the newest iterate ($0.54$ at 37 iterates and $0.57$ at 1{,}537), which is nearly always its largest weight (Figure~\ref{fig:mech}, left), and iterates more than a few steps old no longer contribute, however long the loop runs. Its accuracy on the diagnostic puzzles follows the same pattern (Figure~\ref{fig:mech}, right): it rises quickly, to 80.1\% by 65 iterates, and then stays at 80.3\% from 150 iterates to 1{,}537, although its state is still moving. \Lia{} draws on a pool that grows with the run: an effective 8.8 iterates at 37, 37 at 193, and 234 at 1{,}537. On average it sits between decay's short window and the control's diffuse average (556 of 1{,}537). Positions differ widely, however: the mean largest weight stays near $0.3$ while the mean effective count grows, which is possible only if some positions stay concentrated while others spread over much of the history. It starts more slowly, moving its state about a quarter as far per update as decay at 37 iterates (a relative change of $0.007$ against $0.027$), passes decay at 135 iterates, and stays ahead from there. A plausible reading is that decay moves quickly to a state it then cannot improve on, while \lia{} moves more slowly but keeps combining a growing number of iterates. We have not tested this, and it describes our decay reproduction.
+
+\section{Related work}
+\paragraph{Looped and recursive reasoners.} Universal Transformers \cite{dehghani2019universal} and recurrent-depth language models \cite{geiping2025recurrent} scale test-time compute by iterating a shared block. HRM and TRM \cite{wang2025hrm,jolicoeur2025trm} use nested recursion for puzzle reasoning, and overthinking under long iteration was studied by \cite{bansal2022overthinking}.
+\paragraph{Mixing across depth.} Attention Residuals \cite{kimi2026attnres} attend over earlier layers' outputs in standard Transformers. InfiLoop \cite{li2026infiloop} applies the idea to loop iterates with content scores and exponential decay, and our experiments build on its released implementation. \Lia{} shares the iterate-attention formulation but replaces decay with length-dependent sharpening.
+\paragraph{Length-dependent softmax scaling.} Scaling attention logits by $\log n$ addresses dilution over long sequences \cite{chiang2022overcoming,nakanishi2025ssmax}. We apply it to the loop axis, where $n$ is the number of iterates and grows with test-time depth.
+
+\section{Limitations}
+\begin{itemize}
+\item \textbf{One training seed per configuration.} We have not measured training-seed variance for this setup. Our paired tests account for puzzle-sampling noise only, so differences of a few points, including the gap at large depth, should be read as provisional. Additional seeds are left to a later version.
+\item \textbf{One task, one model size, few depth settings.} We evaluate only Sudoku-Extreme with a 7M-parameter model and extrapolate depth mainly along one sweep (H32L6). H32L6 is not the protocol of InfiLoop's own depth study, which adds segments at H6L12; we evaluate that setting at a single point ($S=12$), where the inner loop is doubled, the outer history is only 73 iterates, and \lia{} trails (\res{ours}{H6L12_S12}\% against \res{infiloop}{H6L12_S12}\%). Our claim does not cover test-time changes to the inner loop. Deeper H6L12 settings and H3L6 with more segments are left to a later version.
+\item \textbf{Baseline strength.} Our decay reproduction plateaus where InfiLoop reports continued gains, and is 4.2 points below their reported accuracy at H6L12 with $S=12$. Comparisons against a stronger decay baseline could narrow or remove the gap at large depth.
+\item \textbf{No tuning per configuration.} All configurations use the released recipe, including weight decay on the scalar parameters $\beta$ and $\kappa$.
+\item \textbf{Memory.} Unlike decay's constant-memory recurrence, \lia{} stores its full outer history, which grows linearly with test-time depth.
+\item \textbf{Confounded comparisons.} Decay clips its outer scores and \lia{} does not, so part of the gap at large depth could come from clipping rather than from decay. Moving from both axes to the outer axis changes the inner rule and the clipping together, so the two causes of the collapse are not separated.
+\item \textbf{Inferred mechanism.} That the growth of the scale with $n$ is what sustains the gain at depth rests on routing measurements along a trajectory; we did not intervene on the scale at test time, for example by holding it at its training value. The control's deficit at the training depth is unexplained.
+\end{itemize}
+
+\section{Conclusion}
+Iterate attention lets a looped reasoner keep good intermediate states, but under a fixed score gap its weights dilute as the loop runs longer. \Lia{} scales scores with the length of the history instead of discounting old iterates. Applied to the outer axis with unclipped scores, and with the inner loop kept at its trained length, it trails near the training depth but keeps improving as outer iterations are added at test time, reaching \res{ours}{H32L6_S48}\% against \res{infiloop}{H32L6_S48}\% for our reproduction of decay-based attention at 21{,}504 layers, on one training seed. Without the $\log n$ scale the same model is far weaker and gains much less from depth, although it concentrates its attention as much at the end of the training history; beyond it, its largest mixing weight falls by more than half while that of \lia{} holds steady. Applied to both axes with clipped scores, it collapses: 96\% of its outer scores saturate the clip, so outer mixing stays nearly uniform, and the inner connection reduces to a running mean. Multiple seeds and a second task are the next steps.
+
+\section*{Acknowledgments}
+Experiments ran on the HPC3 cluster of UC Irvine's Research Cyberinfrastructure Center. We acknowledge and thank the InfiLoop authors for their implementation, which serves as the basis for this work. AI agents (Claude, Anthropic) were used to help debug the experiment setup and for light writing assistance with structure and format.
+
+\begin{thebibliography}{99}\small
+\bibitem{bansal2022overthinking} A.~Bansal, A.~Schwarzschild, E.~Borgnia, Z.~Emam, F.~Huang, M.~Goldblum, and T.~Goldstein. End-to-end algorithm synthesis with recurrent networks: extrapolation without overthinking. In \emph{NeurIPS}, 2022.
+\bibitem{chiang2022overcoming} D.~Chiang and P.~Cholak. Overcoming a theoretical limitation of self-attention. In \emph{ACL}, 2022.
+\bibitem{dehghani2019universal} M.~Dehghani, S.~Gouws, O.~Vinyals, J.~Uszkoreit, and {\L}.~Kaiser. Universal transformers. In \emph{ICLR}, 2019.
+\bibitem{geiping2025recurrent} J.~Geiping, S.~McLeish, N.~Jain, J.~Kirchenbauer, S.~Singh, B.~R.~Bartoldson, B.~Kailkhura, A.~Bhatele, and T.~Goldstein. Scaling up test-time compute with latent reasoning: a recurrent depth approach. In \emph{NeurIPS}, 2025.
+\bibitem{jolicoeur2025trm} A.~Jolicoeur-Martineau. Less is more: recursive reasoning with tiny networks. \emph{arXiv:2510.04871}, 2025.
+\bibitem{kimi2026attnres} Kimi Team. Attention residuals. \emph{arXiv:2603.15031}, 2026.
+\bibitem{li2026infiloop} P.~Li, D.~Muhtar, D.~He, G.~Su, L.~Yin, and S.~Liu. Scaling to tens of thousands of test-time iterations with loop-native attention residuals. \emph{arXiv:2610.11570}, 2026.
+\bibitem{mcnemar1947} Q.~McNemar. Note on the sampling error of the difference between correlated proportions or percentages. \emph{Psychometrika}, 12(2):153--157, 1947.
+\bibitem{nakanishi2025ssmax} K.~M.~Nakanishi. Scalable-softmax is superior for attention. \emph{arXiv:2501.19399}, 2025.
+\bibitem{wang2025hrm} G.~Wang, J.~Li, Y.~Sun, X.~Chen, C.~Liu, Y.~Wu, M.~Lu, S.~Song, and Y.~Abbasi Yadkori. Hierarchical reasoning model. \emph{arXiv:2506.21734}, 2025.
+\end{thebibliography}
+
+\end{document}

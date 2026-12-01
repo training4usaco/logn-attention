@@ -4,3 +4,5 @@ __pycache__/
 previews/
 sudoku/data/
 sudoku/runs/
+paper/arxiv.tar.gz
+paper/arxiv_preview.pdf
