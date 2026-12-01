@@ -1,6 +1,8 @@
 import argparse
 import json
 import math
+import os
+import time
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
@@ -9,11 +11,14 @@ import numpy as np
 import torch
 
 from data import load_split, train_batches
-from model import Config, InfiLoop, loss_function
+from model import CONNECTIONS, Config, InfiLoop, loss_function
 
 
 def environment(args):
     torch.set_num_threads(args.threads)
+    # A job that was allocated a GPU but cannot initialise CUDA must fail, not quietly train in fp32 on the CPU.
+    if args.device == 'auto' and os.environ.get('CUDA_VISIBLE_DEVICES') and not torch.cuda.is_available():
+        raise RuntimeError('a GPU was allocated but CUDA failed to initialise')
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device)
     dtype = args.dtype
     if dtype == 'auto':
@@ -30,30 +35,65 @@ def tensors(x, y, device):
             torch.as_tensor(np.array(y, dtype=np.int64), device=device))
 
 
+def atomic_save(payload, path, attempts=5):
+    path = Path(path)
+    temporary = path.with_suffix('.tmp')
+    for attempt in range(attempts):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(payload, temporary)
+            temporary.replace(path)
+            return
+        except (OSError, RuntimeError):
+            # HPC3's BeeGFS intermittently reports existing directories as missing; one failed save must not end a run.
+            if attempt == attempts - 1:
+                raise
+            time.sleep(30 * (attempt + 1))
+
+
 def save_model(path, model, ema, step):
     state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
     state.update({name: value.detach().cpu().clone() for name, value in ema.items()})
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.tmp')
-    torch.save(dict(config=asdict(model.config), model=state, step=step), temporary)
-    temporary.replace(path)
+    atomic_save(dict(config=asdict(model.config), model=state, step=step), path)
 
 
 def train(args):
     device, dtype = environment(args)
     torch.manual_seed(args.seed)
-    config = Config(args.hidden_size, args.num_heads, args.layers, args.h_cycles, args.l_cycles)
+    config = Config(args.hidden_size, args.num_heads, args.layers, args.h_cycles, args.l_cycles,
+                    connection=args.connection, inner_connection=args.inner_connection,
+                    outer_connection=args.outer_connection, inner_clamp=args.inner_clamp, outer_clamp=args.outer_clamp)
     model = InfiLoop(config, dtype).to(device).train()
+    if args.compile:
+        model.block.compile()
     parameters = {name: value for name, value in model.named_parameters() if name != 'prefix'}
     optimizer = torch.optim.AdamW(parameters.values(), lr=args.lr, betas=(0.9, 0.95), weight_decay=1.0)
     ema = {name: value.detach().clone() for name, value in parameters.items()}
     batches = train_batches(args.data, args.batch_size, args.seed)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    if (output / 'model.pt').exists() or (output / 'train.jsonl').exists():
+    first_step = 1
+    if args.resume and (output / 'resume.pt').exists():
+        saved = torch.load(output / 'resume.pt', map_location=device, weights_only=False)
+        keys = ('connection', 'inner_connection', 'outer_connection', 'inner_clamp', 'outer_clamp', 'steps')
+        if any(saved['args'].get(key, getattr(Config, key, None)) != getattr(args, key) for key in keys):
+            raise ValueError(f'{output}/resume.pt was written by a different run configuration')
+        model.load_state_dict(saved['model'])
+        optimizer.load_state_dict(saved['optimizer'])
+        for name, value in saved['ema'].items():
+            ema[name].copy_(value)
+        torch.set_rng_state(saved['torch_rng'].cpu())
+        first_step = saved['step'] + 1
+        for _ in range(saved['step']):
+            next(batches)
+        print(json.dumps(dict(resumed_from_step=saved['step'])), flush=True)
+    elif not args.resume and ((output / 'model.pt').exists() or (output / 'train.jsonl').exists()):
         raise FileExistsError(f'{output} already contains a run; choose another output directory')
-    (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
+    else:
+        (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
+    if first_step > args.steps:
+        print(json.dumps(dict(already_complete=args.steps)), flush=True)
+        return
     train_x, _ = load_split(args.data, 'train')
     groups = np.load(Path(args.data) / 'train/all__group_indices.npy')
     print(json.dumps(dict(device=str(device), dtype=str(dtype), parameters=sum(p.numel() for p in model.parameters()),
@@ -61,8 +101,9 @@ def train(args):
                           batch_size=args.batch_size, micro_batch_size=min(args.micro_batch_size, args.batch_size),
                           steps=args.steps, segments=args.segments)), flush=True)
     states = []
-    with (output / 'train.jsonl').open('w') as log:
-        for step in range(1, args.steps + 1):
+    started = time.time()
+    with (output / 'train.jsonl').open('a' if first_step > 1 else 'w') as log:
+        for step in range(first_step, args.steps + 1):
             new_x, new_y = next(batches)
             if (step - 1) % args.segments == 0:
                 x, y = new_x, new_y
@@ -98,7 +139,10 @@ def train(args):
                     ema[name].mul_(0.999).add_(value, alpha=0.001)
             if step == 1 or step % args.log_every == 0 or step == args.steps:
                 record = dict(step=step, loss=loss_value, exact_accuracy=solved / len(x),
-                              cell_accuracy=cells / (81 * len(x)), lr=args.lr * multiplier)
+                              cell_accuracy=cells / (81 * len(x)), lr=args.lr * multiplier,
+                              elapsed=round(time.time() - started, 1))
+                if device.type == 'cuda':
+                    record['max_memory_gb'] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)
                 text = json.dumps(record)
                 print(text, flush=True)
                 log.write(text + '\n')
@@ -106,6 +150,15 @@ def train(args):
             if step % args.save_every == 0 or step == args.steps:
                 save_model(output / 'model.pt', model, ema, step)
                 save_model(output / f'step_{step}.pt', model, ema, step)
+            if args.resume and (step % args.resume_every == 0 or step == args.steps):
+                save_resume(output / 'resume.pt', model, optimizer, ema, step, args)
+            if step == args.stop_after:
+                break
+
+
+def save_resume(path, model, optimizer, ema, step, args):
+    atomic_save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), ema=ema, step=step,
+                     torch_rng=torch.get_rng_state(), args=vars(args)), path)
 
 
 @torch.no_grad()
@@ -120,9 +173,26 @@ def evaluate(args):
     model.load_state_dict(checkpoint['model'], strict=True)
     x, y = load_split(args.data, 'test')
     count = min(args.limit, len(x)) if args.limit else len(x)
-    solved = cells = 0
-    for start in range(0, count, args.batch_size):
-        inputs, labels = tensors(x[start:min(start + args.batch_size, count)], y[start:min(start + args.batch_size, count)], device)
+    if args.sample_seed is None:
+        indices = np.arange(count)
+    else:
+        indices = np.sort(np.random.default_rng(args.sample_seed).permutation(len(x))[:count])
+    solved = cells = first = 0
+    solved_by_puzzle = []
+    partial = Path(args.output).with_suffix('.partial.json') if args.output else None
+    key = dict(checkpoint_step=checkpoint['step'], h_cycles=model.config.h_cycles, l_cycles=model.config.l_cycles,
+               segments=args.segments, count=count, sample_seed=args.sample_seed, batch_size=args.batch_size)
+    if partial and partial.exists():
+        saved = json.loads(partial.read_text())
+        if saved['key'] == key:
+            first, cells, solved_by_puzzle = saved['next'], saved['cells'], saved['solved']
+            solved = sum(solved_by_puzzle)
+            print(json.dumps(dict(resumed_at=first)), flush=True)
+    for batch_number, start in enumerate(range(first, count, args.batch_size)):
+        if args.max_batches and batch_number == args.max_batches:
+            return
+        batch = indices[start:start + args.batch_size]
+        inputs, labels = tensors(x[batch], y[batch], device)
         state = None
         with precision(device, dtype):
             for _ in range(args.segments):
@@ -132,16 +202,25 @@ def evaluate(args):
         correct = logits.argmax(-1).eq(labels)
         solved += correct.all(-1).sum().item()
         cells += correct.sum().item()
+        solved_by_puzzle += correct.all(-1).int().tolist()
         print(f'{min(start + args.batch_size, count)}/{count}', flush=True)
+        if partial:
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            temporary = partial.with_suffix('.tmp')
+            temporary.write_text(json.dumps(dict(key=key, next=start + args.batch_size, cells=cells, solved=solved_by_puzzle)))
+            temporary.replace(partial)
     result = dict(examples=count, exact_accuracy=solved / count, cell_accuracy=cells / (81 * count),
                   segments=args.segments, h_cycles=model.config.h_cycles, l_cycles=model.config.l_cycles,
                   transformer_layer_evaluations=args.segments * model.config.h_cycles * (model.config.l_cycles + 1) * model.config.layers,
-                  checkpoint_step=checkpoint['step'], dtype=str(dtype), device=str(device))
+                  checkpoint_step=checkpoint['step'], dtype=str(dtype), device=str(device), sample_seed=args.sample_seed)
     print(json.dumps(result, indent=2))
+    result.update(puzzle_indices=indices.tolist(), solved=solved_by_puzzle)
     if args.output:
         path = Path(args.output)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(result, indent=2) + '\n')
+        if partial and partial.exists():
+            partial.unlink()
 
 
 def main():
@@ -171,16 +250,29 @@ def main():
     training.add_argument('--seed', type=int, default=991231)
     training.add_argument('--log-every', type=int, default=10)
     training.add_argument('--save-every', type=int, default=6510)
+    training.add_argument('--connection', choices=CONNECTIONS, default='decay')
+    training.add_argument('--inner-connection', choices=CONNECTIONS + ('',), default='')
+    training.add_argument('--outer-connection', choices=CONNECTIONS + ('',), default='')
+    training.add_argument('--inner-clamp', type=float, default=8.0)
+    training.add_argument('--outer-clamp', type=float, default=8.0)
+    training.add_argument('--resume', action='store_true')
+    training.add_argument('--resume-every', type=int, default=6000)
+    training.add_argument('--stop-after', type=int, default=0)
+    training.add_argument('--compile', action='store_true')
     evaluation.add_argument('--checkpoint', required=True)
     evaluation.add_argument('--h-cycles', type=int)
     evaluation.add_argument('--l-cycles', type=int)
     evaluation.add_argument('--limit', type=int, default=0)
+    evaluation.add_argument('--sample-seed', type=int)
+    evaluation.add_argument('--max-batches', type=int, default=0)
     evaluation.add_argument('--output')
     args = parser.parse_args()
-    for key in ('batch_size', 'micro_batch_size', 'segments', 'threads', 'steps', 'log_every', 'save_every', 'h_cycles', 'l_cycles'):
+    for key in ('batch_size', 'micro_batch_size', 'segments', 'threads', 'steps', 'log_every', 'save_every', 'resume_every', 'h_cycles', 'l_cycles'):
         value = getattr(args, key, None)
         if value is not None and value < 1:
             parser.error(f'{key} must be positive')
+    if args.command == 'train' and args.resume_every % args.segments:
+        parser.error('resume-every must be a multiple of segments so carried states reset after a resume')
     if args.command == 'train' and (args.warmup < 0 or args.lr <= 0 or args.prefix_lr <= 0):
         parser.error('Learning rates must be positive and warmup must be nonnegative')
     if args.command == 'evaluate' and args.limit < 0:

@@ -6,6 +6,10 @@ from torch import nn
 from torch.nn import functional as F
 
 
+CONNECTIONS = ('decay', 'nodecay', 'carry', 'logn', 'softmax')
+HISTORY = ('logn', 'softmax')
+
+
 @dataclass
 class Config:
     hidden_size: int = 512
@@ -14,8 +18,22 @@ class Config:
     h_cycles: int = 3
     l_cycles: int = 6
     beta_init: float = 0.55
+    connection: str = 'decay'
+    inner_connection: str = ''
+    outer_connection: str = ''
+    inner_clamp: float = 8.0
+    outer_clamp: float = 8.0
 
     def __post_init__(self):
+        self.inner_connection = self.inner_connection or self.connection
+        self.outer_connection = self.outer_connection or self.connection
+        for mode, clamp in ((self.inner_connection, self.inner_clamp), (self.outer_connection, self.outer_clamp)):
+            if mode not in CONNECTIONS:
+                raise ValueError(f'connection must be one of {CONNECTIONS}')
+            if clamp < 0:
+                raise ValueError('clamp must be nonnegative')
+            if clamp == 0 and mode in ('decay', 'nodecay'):
+                raise ValueError('decay and nodecay exponentiate scores into running sums and need a clamp')
         if min(self.hidden_size, self.num_heads, self.layers, self.h_cycles, self.l_cycles) < 1:
             raise ValueError('Model dimensions and loop counts must be positive')
         if self.hidden_size % self.num_heads or (self.hidden_size // self.num_heads) % 2:
@@ -104,22 +122,50 @@ class Block(nn.Module):
 
 
 class Connection(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, mode=None, clamp=8.0):
         super().__init__()
+        self.mode = mode or config.connection
+        self.clamp = clamp
         self.weight = nn.Parameter(torch.zeros(1, config.hidden_size))
         self.beta_logit = nn.Parameter(torch.logit(torch.tensor([config.beta_init])))
+        if self.mode == 'logn':
+            self.log_n_scale = nn.Parameter(torch.zeros(1))
+
+    def logit(self, x):
+        score = torch.einsum('hd,btd->bth', self.weight.to(x.dtype), rms_norm(x, 1e-6)).float()
+        return score.clamp(-self.clamp, self.clamp) if self.clamp else score
 
     def score(self, x):
-        return torch.einsum('hd,btd->bth', self.weight.to(x.dtype), rms_norm(x, 1e-6)).float().clamp(-8, 8).exp()
+        return self.logit(x).exp()
+
+    def beta(self):
+        if self.mode == 'nodecay':
+            return 1.0
+        if self.mode == 'carry':
+            return 0.0
+        return self.beta_logit.sigmoid().float()
 
     def start(self, x):
+        if self.mode in HISTORY:
+            return x[:, None], self.logit(x)[:, None]
         weight = self.score(x)
         return weight * x.float(), weight
 
     def forward(self, x, memory):
+        if self.mode in HISTORY:
+            candidates, logits = memory
+            candidates = torch.cat((candidates, x[:, None]), dim=1)
+            logits = torch.cat((logits, self.logit(x)[:, None]), dim=1)
+            if self.mode == 'logn':
+                logits_used = (1 + self.log_n_scale.float()) * math.log(candidates.shape[1]) * logits
+            else:
+                logits_used = logits
+            weights = torch.softmax(logits_used, dim=1)
+            mixed = torch.einsum('bnth,bntd->btd', weights, candidates.float())
+            return mixed.to(x.dtype), (candidates, logits)
         numerator, denominator = memory
         weight = self.score(x)
-        beta = self.beta_logit.sigmoid().float()
+        beta = self.beta()
         numerator = beta * numerator + weight * x.float()
         denominator = beta * denominator + weight
         return (numerator / denominator).to(x.dtype), (numerator, denominator)
@@ -134,8 +180,8 @@ class InfiLoop(nn.Module):
         self.head = Linear(config.hidden_size, 11)
         self.prefix = nn.Parameter(torch.zeros(1, config.hidden_size))
         self.block = Block(config)
-        self.inner = Connection(config)
-        self.outer = Connection(config)
+        self.inner = Connection(config, config.inner_connection, config.inner_clamp)
+        self.outer = Connection(config, config.outer_connection, config.outer_clamp)
         self.register_buffer('initial_h', initialize(torch.empty(config.hidden_size, dtype=dtype), 1))
         self.register_buffer('initial_l', initialize(torch.empty(config.hidden_size, dtype=dtype), 1))
 
