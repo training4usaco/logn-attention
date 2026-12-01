@@ -30,14 +30,14 @@
 \newcommand{\lian}{log-$n$}
 
 \title{Log-$n$ Scaled Attention for\\Long-Running Looped Transformers}
-\author{Alex Liu}
+\author{Alex Liu\\[4pt]{\normalsize\url{https://github.com/training4usaco/logn-attention}}}
 \date{}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-Looped Transformers can spend more test-time compute by running more iterations, but passing only the latest state forward lets later iterations overwrite earlier progress. Attending over all previous iterates avoids this, yet softmax attention dilutes as the number of iterates $n$ grows. We propose \emph{\lia}, which keeps the full history and multiplies the iterate scores by $\log n$, so that a clearly better iterate keeps its weight as the history grows. In a 7M-parameter recursive reasoner on Sudoku-Extreme, we apply it to the outer loop and add outer iterations at test time, keeping the inner loop at its trained length. The same weights keep improving as the loop runs longer: from 2{,}688 to 21{,}504 executed layers they solve \dgain{ours}{H32L6_S6}{H32L6_S48} further puzzles and lose \dloss{ours}{H32L6_S6}{H32L6_S48}. Decay-based iterate attention (InfiLoop) is ahead near the training depth (\res{infiloop}{H3L6_S12}\% against \res{ours}{H3L6_S12}\%) but plateaus in our reproduction, and at 21{,}504 layers \lia{} reaches \res{ours}{H32L6_S48}\% against \res{infiloop}{H32L6_S48}\% (paired McNemar test, \pv{ours}{infiloop}{H32L6_S48}). A control without the $\log n$ scale is 9 to 18 points weaker at every depth evaluated. All results use one training seed per configuration. Code is available at \url{https://github.com/training4usaco/logn-attention}.
+Looped Transformers can spend more test-time compute by running more iterations, but passing only the latest state forward lets later iterations overwrite earlier progress. Attending over all previous iterates avoids this, yet softmax attention dilutes as the number of iterates $n$ grows. We propose \emph{\lia}, which keeps the full history and multiplies the iterate scores by $\log n$, so that a clearly better iterate keeps its weight as the history grows. In a 7M-parameter recursive reasoner on Sudoku-Extreme, we apply it to the outer loop and add outer iterations at test time, keeping the inner loop at its trained length. The same weights keep improving as the loop runs longer: from 2{,}688 to 21{,}504 executed layers they solve \dgain{ours}{H32L6_S6}{H32L6_S48} further puzzles and lose \dloss{ours}{H32L6_S6}{H32L6_S48}. Decay-based iterate attention (InfiLoop) is ahead near the training depth (\res{infiloop}{H3L6_S12}\% against \res{ours}{H3L6_S12}\%) but plateaus in our reproduction, and at 21{,}504 layers \lia{} reaches \res{ours}{H32L6_S48}\% against \res{infiloop}{H32L6_S48}\% (paired McNemar test, \pv{ours}{infiloop}{H32L6_S48}). A control without the $\log n$ scale is 9 to 18 points weaker at every depth evaluated. All results use one training seed per configuration.
 \end{abstract}
 
 \section{Introduction}
